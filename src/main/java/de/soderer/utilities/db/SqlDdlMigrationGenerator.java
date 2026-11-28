@@ -167,6 +167,27 @@ public class SqlDdlMigrationGenerator {
 	}
 
 	/**
+	 * Statements of the migration script in three phases, so that the script runs without dependency errors:
+	 * <ol>
+	 *   <li>Dropping foreign keys (before the referenced tables, columns or keys are dropped)</li>
+	 *   <li>All other statements (schemas, tables, columns, primary and unique keys, owners, comments)</li>
+	 *   <li>Adding foreign keys (after the referenced tables, columns and keys exist)</li>
+	 * </ol>
+	 */
+	private static class MigrationPhases {
+		final List<String> foreignKeyDrops = new ArrayList<>();
+		final List<String> statements = new ArrayList<>();
+		final List<String> foreignKeyAdds = new ArrayList<>();
+
+		List<String> getAllStatements() {
+			final List<String> allStatements = new ArrayList<>(foreignKeyDrops);
+			allStatements.addAll(statements);
+			allStatements.addAll(foreignKeyAdds);
+			return allStatements;
+		}
+	}
+
+	/**
 	 * Computes the structural diff of both DDL streams and writes the migration script without sorting.
 	 * Convenience overload of {@link #diff(InputStream, InputStream, OutputStream, boolean, boolean, boolean)}.
 	 *
@@ -234,7 +255,7 @@ public class SqlDdlMigrationGenerator {
 			final MigrationStatistics stats,
 			final boolean sortBySchema, final boolean sortByTable, final boolean sortByColumn) {
 
-		final List<String> statements = new ArrayList<>();
+		final MigrationPhases phases = new MigrationPhases();
 
 		final Map<String, DbSchema> srcSchemas = source.getSchemas();
 		final Map<String, DbSchema> dstSchemas = destination.getSchemas();
@@ -263,41 +284,47 @@ public class SqlDdlMigrationGenerator {
 					tableNames.sort(Comparator.naturalOrder());
 				}
 				for (final String tableName : tableNames) {
-					statements.add(dropTable(schemaName, tableName));
+					phases.statements.add(dropTable(schemaName, srcSchema.getTables().get(tableName), phases));
 					stats.tablesDropped++;
 				}
-				statements.add("DROP SCHEMA " + quote(schemaName) + ";");
-				stats.schemasDropped++;
+				// The default schema of DDL without schema names is no real schema and must not be dropped
+				if (!isDefaultSchema(schemaName)) {
+					phases.statements.add("DROP SCHEMA " + quote(schemaName) + ";");
+					stats.schemasDropped++;
+				}
 
 			} else if (!inSrc && inDst) {
 				final DbSchema dstSchema = dstSchemas.get(schemaName);
-				statements.add("CREATE SCHEMA " + quote(schemaName) + ";");
-				if (dstSchema.getOwner() != null) {
-					statements.add("ALTER SCHEMA " + quote(schemaName) + " OWNER TO " + quote(dstSchema.getOwner()) + ";");
+				// The default schema of DDL without schema names is no real schema and must not be created
+				if (!isDefaultSchema(schemaName)) {
+					phases.statements.add("CREATE SCHEMA " + quote(schemaName) + ";");
+					if (dstSchema.getOwner() != null) {
+						phases.statements.add("ALTER SCHEMA " + quote(schemaName) + " OWNER TO " + quote(dstSchema.getOwner()) + ";");
+					}
+					stats.schemasCreated++;
 				}
-				stats.schemasCreated++;
 				final List<String> tableNames = new ArrayList<>(dstSchema.getTables().keySet());
 				if (sortByTable) {
 					tableNames.sort(Comparator.naturalOrder());
 				}
 				for (final String tableName : tableNames) {
-					statements.addAll(createTable(schemaName, dstSchema.getTables().get(tableName), sortByColumn));
+					phases.statements.addAll(createTable(schemaName, dstSchema.getTables().get(tableName), sortByColumn, phases));
 					stats.tablesCreated++;
 				}
 
 			} else {
-				statements.addAll(diffSchema(schemaName, srcSchemas.get(schemaName), dstSchemas.get(schemaName),
-						stats, sortByTable, sortByColumn));
+				diffSchema(schemaName, srcSchemas.get(schemaName), dstSchemas.get(schemaName),
+						stats, sortByTable, sortByColumn, phases);
 			}
 		}
 
-		return statements;
+		return phases.getAllStatements();
 	}
 
-	private static List<String> diffSchema(final String schemaName, final DbSchema source, final DbSchema destination,
-			final MigrationStatistics stats, final boolean sortByTable, final boolean sortByColumn) {
+	private static void diffSchema(final String schemaName, final DbSchema source, final DbSchema destination,
+			final MigrationStatistics stats, final boolean sortByTable, final boolean sortByColumn, final MigrationPhases phases) {
 
-		final List<String> statements = new ArrayList<>();
+		final List<String> statements = phases.statements;
 
 		final Map<String, DbTable> srcTables = source.getTables();
 		final Map<String, DbTable> dstTables = destination.getTables();
@@ -320,13 +347,13 @@ public class SqlDdlMigrationGenerator {
 			final boolean inDst = dstTables.containsKey(tableName);
 
 			if (inSrc && !inDst) {
-				statements.add(dropTable(schemaName, tableName));
+				statements.add(dropTable(schemaName, srcTables.get(tableName), phases));
 				stats.tablesDropped++;
 			} else if (!inSrc && inDst) {
-				statements.addAll(createTable(schemaName, dstTables.get(tableName), sortByColumn));
+				statements.addAll(createTable(schemaName, dstTables.get(tableName), sortByColumn, phases));
 				stats.tablesCreated++;
 			} else {
-				statements.addAll(diffTable(schemaName, srcTables.get(tableName), dstTables.get(tableName), stats, sortByColumn));
+				statements.addAll(diffTable(schemaName, srcTables.get(tableName), dstTables.get(tableName), stats, sortByColumn, phases));
 			}
 		}
 
@@ -341,12 +368,10 @@ public class SqlDdlMigrationGenerator {
 					+ " IS " + sqlString(destination.getSchemaComment()) + ";");
 			stats.commentsChanged++;
 		}
-
-		return statements;
 	}
 
 	private static List<String> diffTable(final String schemaName, final DbTable source, final DbTable destination,
-			final MigrationStatistics stats, final boolean sortByColumn) {
+			final MigrationStatistics stats, final boolean sortByColumn, final MigrationPhases phases) {
 
 		final List<String> statements = new ArrayList<>();
 		final String qualifiedTable = qualifiedName(schemaName, destination.getTableName());
@@ -392,7 +417,7 @@ public class SqlDdlMigrationGenerator {
 
 		statements.addAll(diffUniqueKeys(qualifiedTable, source.getUniqueKeys(), destination.getUniqueKeys(), stats));
 
-		statements.addAll(diffForeignKeys(qualifiedTable, source.getForeignKeys(), destination.getForeignKeys(), stats));
+		diffForeignKeys(qualifiedTable, source.getForeignKeys(), destination.getForeignKeys(), stats, phases);
 
 		if (isOwnerChanged(source.getOwner(), destination.getOwner())) {
 			statements.add("ALTER TABLE " + qualifiedTable + " OWNER TO " + quote(destination.getOwner()) + ";");
@@ -520,11 +545,13 @@ public class SqlDdlMigrationGenerator {
 		return statements;
 	}
 
-	private static List<String> diffForeignKeys(final String qualifiedTable,
+	/**
+	 * Dropped foreign keys go to the first phase, added foreign keys to the last phase of the migration script.
+	 */
+	private static void diffForeignKeys(final String qualifiedTable,
 			final List<DbForeignKey> srcForeignKeys, final List<DbForeignKey> dstForeignKeys,
-			final MigrationStatistics stats) {
+			final MigrationStatistics stats, final MigrationPhases phases) {
 
-		final List<String> statements = new ArrayList<>();
 		final List<DbForeignKey> src = srcForeignKeys != null ? srcForeignKeys : new ArrayList<>();
 		final List<DbForeignKey> dst = dstForeignKeys != null ? dstForeignKeys : new ArrayList<>();
 
@@ -534,8 +561,7 @@ public class SqlDdlMigrationGenerator {
 			if (!stillPresent) {
 				final String fkName = srcFk.getForeignKeyName();
 				if (fkName != null) {
-					statements.add("ALTER TABLE " + qualifiedTable
-							+ " DROP CONSTRAINT IF EXISTS " + quote(fkName) + ";");
+					phases.foreignKeyDrops.add(dropForeignKeyStatement(qualifiedTable, fkName));
 					stats.foreignKeysDropped++;
 				}
 			}
@@ -545,16 +571,18 @@ public class SqlDdlMigrationGenerator {
 			final boolean alreadyExists = src.stream()
 					.anyMatch(srcFk -> foreignKeysEqual(srcFk, dstFk));
 			if (!alreadyExists) {
-				statements.add(addForeignKeyStatement(qualifiedTable, dstFk));
+				phases.foreignKeyAdds.add(addForeignKeyStatement(qualifiedTable, dstFk));
 				stats.foreignKeysAdded++;
 			}
 		}
-
-		return statements;
 	}
 
+	/**
+	 * Creates the CREATE TABLE statement and its owner and comment statements. The foreign keys of the new table are
+	 * added in the last phase of the migration script, because the referenced tables may be created later.
+	 */
 	private static List<String> createTable(final String schemaName, final DbTable table,
-			final boolean sortByColumn) {
+			final boolean sortByColumn, final MigrationPhases phases) {
 		final List<String> statements = new ArrayList<>();
 		final String qualifiedTable = qualifiedName(schemaName, table.getTableName());
 		final StringBuilder sb = new StringBuilder();
@@ -587,7 +615,7 @@ public class SqlDdlMigrationGenerator {
 
 		if (table.getForeignKeys() != null) {
 			for (final DbForeignKey fk : table.getForeignKeys()) {
-				entries.add("\n    " + inlineForeignKey(fk));
+				phases.foreignKeyAdds.add(addForeignKeyStatement(qualifiedTable, fk));
 			}
 		}
 
@@ -634,8 +662,32 @@ public class SqlDdlMigrationGenerator {
 		return table.getPrimaryKeyName() != null ? table.getPrimaryKeyName() : "pk_" + tableName;
 	}
 
-	private static String dropTable(final String schemaName, final String tableName) {
-		return "DROP TABLE IF EXISTS " + qualifiedName(schemaName, tableName) + ";";
+	/**
+	 * Creates the DROP TABLE statement. The named foreign keys of the dropped table are dropped in the first phase of
+	 * the migration script, so tables referencing each other can be dropped in any order.
+	 */
+	private static String dropTable(final String schemaName, final DbTable table, final MigrationPhases phases) {
+		final String qualifiedTable = qualifiedName(schemaName, table.getTableName());
+		if (table.getForeignKeys() != null) {
+			for (final DbForeignKey fk : table.getForeignKeys()) {
+				if (fk.getForeignKeyName() != null) {
+					phases.foreignKeyDrops.add(dropForeignKeyStatement(qualifiedTable, fk.getForeignKeyName()));
+				}
+			}
+		}
+		return "DROP TABLE IF EXISTS " + qualifiedTable + ";";
+	}
+
+	private static String dropForeignKeyStatement(final String qualifiedTable, final String foreignKeyName) {
+		return "ALTER TABLE " + qualifiedTable + " DROP CONSTRAINT IF EXISTS " + quote(foreignKeyName) + ";";
+	}
+
+	/**
+	 * The schema of DDL without schema names (e.g. "CREATE TABLE test_tbl …") is stored with an empty name. It stands
+	 * for the default schema of the database and is never created or dropped.
+	 */
+	private static boolean isDefaultSchema(final String schemaName) {
+		return schemaName == null || schemaName.isEmpty();
 	}
 
 	private static String columnDefinition(final DbColumn col) {

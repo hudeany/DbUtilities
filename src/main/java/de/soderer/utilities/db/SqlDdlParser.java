@@ -143,10 +143,10 @@ public class SqlDdlParser {
 	 */
 	public static DbStructure parse(final InputStream inputStream) throws IOException, DbStructureException {
 
-		final String sql = readAll(inputStream);
+		final String sql = removeCopyDataBlocks(readAll(inputStream));
 		// psql meta commands (e.g. "\\restrict …" of newer pg_dump versions) are no SQL and end without semicolon,
 		// so they would be prepended to the next statement
-		final String stripped = stripComments(sql).replaceAll("(?m)^\\s*\\\\[a-zA-Z].*$", "");
+		final String stripped = stripComments(sql, isMysqlDump(sql)).replaceAll("(?m)^\\s*\\\\[a-zA-Z].*$", "");
 		final List<String> statements = splitStatements(stripped);
 
 		final DbStructure structure = new DbStructure();
@@ -156,7 +156,8 @@ public class SqlDdlParser {
 			if (trimmed.isEmpty()) {
 				continue;
 			}
-			final String upper = trimmed.toUpperCase();
+			// Whitespace is normalized only for the detection of the statement type, e.g. "CREATE   TABLE" or "CREATE\nTABLE"
+			final String upper = trimmed.toUpperCase().replaceAll("\\s+", " ");
 			if (upper.startsWith("CREATE SCHEMA")) {
 				parseCreateSchema(trimmed, structure);
 			} else if (upper.startsWith("ALTER SCHEMA")) {
@@ -728,15 +729,20 @@ public class SqlDdlParser {
 				old.getNumericScale(), nullable, old.isAutoIncrement(), old.getDefaultValue()));
 	}
 
-	/** Replaces only the {@code defaultValue} of an existing column's type. */
+	/**
+	 * Replaces only the {@code defaultValue} of an existing column's type. The new default is normalized like a
+	 * DEFAULT clause of CREATE TABLE (e.g. string literals without quotes), so both ways of defining the same default
+	 * are equal.
+	 */
 	private static void replaceDefault(final String columnName, final String newDefault, final DbTable table) {
 		final DbColumn col = table.getColumns().get(columnName);
 		if (col == null || col.getColumnType() == null) {
 			return;
 		}
+		final String normalizedDefault = newDefault == null ? null : parseDefaultValue("DEFAULT " + newDefault);
 		final DbColumnType old = col.getColumnType();
 		col.setColumnType(new DbColumnType(old.getTypeName(), old.getCharacterByteSize(), old.getNumericPrecision(),
-				old.getNumericScale(), old.isNullable(), old.isAutoIncrement(), newDefault));
+				old.getNumericScale(), old.isNullable(), old.isAutoIncrement(), normalizedDefault));
 	}
 
 	// -------------------------------------------------------------------------
@@ -1185,9 +1191,10 @@ public class SqlDdlParser {
 	 * <li>Single-line comments: {@code -- …}</li>
 	 * <li>Block comments: {@code /* … *}{@code /}</li>
 	 * </ul>
-	 * String literals are left intact.
+	 * String literals are left intact. With {@code mysqlEscapes} the MySQL escapes {@code \'} and {@code \\} within
+	 * string literals are honoured, an escaped quote is converted to the standard SQL escape {@code ''}.
 	 */
-	private static String stripComments(final String sql) {
+	private static String stripComments(final String sql, final boolean mysqlEscapes) {
 		final StringBuilder out = new StringBuilder(sql.length());
 		int i = 0;
 		final int len = sql.length();
@@ -1209,6 +1216,17 @@ public class SqlDdlParser {
 				i++;
 				while (i < len) {
 					final char sc = sql.charAt(i);
+					if (mysqlEscapes && sc == '\\' && i + 1 < len) {
+						// MySQL backslash escape: the escaped character never ends the literal
+						final char escaped = sql.charAt(i + 1);
+						if (escaped == '\'') {
+							out.append("''");
+						} else {
+							out.append(sc).append(escaped);
+						}
+						i += 2;
+						continue;
+					}
 					out.append(sc);
 					i++;
 					if (sc == '\'') {
@@ -1253,6 +1271,34 @@ public class SqlDdlParser {
 			i++;
 		}
 		return out.toString();
+	}
+
+	/** pg_dump data block: "COPY … FROM stdin;", the data rows and the terminating line "\." */
+	private static final Pattern COPY_DATA_BLOCK_PATTERN = Pattern.compile("(?ims)^[ \\t]*COPY\\s[^;]*?\\bFROM\\s+stdin\\s*;[^\\n]*\\n.*?^\\\\\\.[ \\t]*$");
+
+	/**
+	 * Removes the data blocks of pg_dump ({@code COPY … FROM stdin;} up to the line {@code \.}). The data rows end
+	 * without semicolon and may contain any characters, so they would be prepended to the next statement, which then
+	 * would be ignored.
+	 *
+	 * @param sql SQL text
+	 * @return SQL text without COPY data blocks
+	 */
+	private static String removeCopyDataBlocks(final String sql) {
+		return COPY_DATA_BLOCK_PATTERN.matcher(sql).replaceAll("");
+	}
+
+	/**
+	 * Detects a MySQL / MariaDB dump, in which a backslash escapes the next character within string literals (e.g.
+	 * {@code 'it\'s'}). In standard SQL (e.g. PostgreSQL with standard_conforming_strings) a backslash is a normal
+	 * character, so the escapes are only honoured for dumps with MySQL syntax: backtick quoted identifiers or
+	 * version comments like {@code /*!40101 … *}{@code /}.
+	 *
+	 * @param sql SQL text
+	 * @return true if the text looks like a MySQL dump
+	 */
+	private static boolean isMysqlDump(final String sql) {
+		return sql.indexOf('`') >= 0 || sql.contains("/*!");
 	}
 
 	// -------------------------------------------------------------------------
