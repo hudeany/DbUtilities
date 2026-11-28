@@ -1590,6 +1590,11 @@ public class SqlDdlParser {
 				sb.append(line).append('\n');
 			}
 		}
+		// A UTF-8 byte order mark (e.g. written by Windows editors) is no whitespace for String.trim(), so the first
+		// statement would start with "﻿" and be ignored as unknown statement type
+		if (sb.length() > 0 && sb.charAt(0) == '﻿') {
+			sb.deleteCharAt(0);
+		}
 		return sb.toString();
 	}
 }
