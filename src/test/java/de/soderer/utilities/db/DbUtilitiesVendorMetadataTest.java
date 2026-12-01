@@ -291,6 +291,25 @@ public class DbUtilitiesVendorMetadataTest {
 		assertNull(mysqlDefaults.get("a"));
 		assertEquals("x", mysqlDefaults.get("b"));
 
+		// SQLite, Derby, Firebird and MsSQL read the JDBC meta data (before, the MySQL statement failed for them)
+		final String[] metaDataColumns = { "COLUMN_NAME", "COLUMN_DEF" };
+		for (final String productName : new String[] { "SQLite", "Apache Derby", "Firebird", "Microsoft SQL Server" }) {
+			final FakeDatabase database = new FakeDatabase(productName).on("META getColumns tab", rows(metaDataColumns,
+					new Object[] { "A", "'it''s'" }, new Object[] { "B", null }, new Object[] { "C", "((5))" }, new Object[] { "D", "DEFAULT 'x'" },
+					new Object[] { "E", "(N'abc')" }, new Object[] { "F", "CURRENT_TIMESTAMP" }, new Object[] { "G", "NULL" }, new Object[] { "H", "(1) + (2)" }));
+			final Map<String, Object> metaDataDefaults = DbUtilities.getColumnDefaultValues(database.connection(), "tab");
+			assertEquals("it's", metaDataDefaults.get("a"), productName);
+			assertTrue(metaDataDefaults.containsKey("b"), productName);
+			assertNull(metaDataDefaults.get("b"), productName);
+			assertEquals("5", metaDataDefaults.get("c"), productName);
+			assertEquals("x", metaDataDefaults.get("d"), productName);
+			assertEquals("abc", metaDataDefaults.get("e"), productName);
+			assertEquals("CURRENT_TIMESTAMP", metaDataDefaults.get("f"), productName);
+			assertNull(metaDataDefaults.get("g"), productName);
+			assertEquals("(1) + (2)", metaDataDefaults.get("h"), productName);
+			assertFalse(database.executed("SELECT schema\\(\\)"), productName);
+		}
+
 		assertThrows(Exception.class, () -> DbUtilities.getColumnDefaultValues((Connection) null, "tab"));
 		assertThrows(Exception.class, () -> DbUtilities.getColumnDefaultValues(mysql.connection(), " "));
 		assertThrows(Exception.class, () -> DbUtilities.getColumnDefaultValues((javax.sql.DataSource) null, "tab"));
@@ -368,7 +387,12 @@ public class DbUtilitiesVendorMetadataTest {
 
 		final FakeDatabase oracle = new FakeDatabase("Oracle").on("FROM all_tables", rows(new String[] { "table_name" }, new Object[] { "APP1" }));
 		assertEquals(List.of("APP1"), DbUtilities.getAvailableTables(oracle.connection(), pattern));
-		assertTrue(oracle.executed("table_name LIKE 'APP%' ESCAPE '\\\\' AND table_name NOT LIKE 'APP\\\\_TMP_' ESCAPE '\\\\' AND table_name LIKE 'OTHER\\\\_\\\\%'"));
+		// Several include patterns are combined with OR (before with AND, so no table was found), exclude patterns with AND
+		assertTrue(oracle.executed("AND \\(table_name LIKE 'APP%' ESCAPE '\\\\' OR table_name LIKE 'OTHER\\\\_\\\\%' ESCAPE '\\\\'\\) AND table_name NOT LIKE 'APP\\\\_TMP_' ESCAPE '\\\\' ORDER BY"));
+		DbUtilities.getAvailableTables(oracle.connection(), "app1");
+		assertTrue(oracle.executed("'SYSTEM'\\) AND table_name LIKE 'APP1' ESCAPE '\\\\' ORDER BY"));
+		DbUtilities.getAvailableTables(oracle.connection(), "it's");
+		assertTrue(oracle.executed("table_name LIKE 'IT''S'"));
 
 		for (final String productName : new String[] { "MySQL", "MariaDB" }) {
 			final FakeDatabase database = new FakeDatabase(productName).on("FROM information_schema.tables", rows(new String[] { "table_schema", "table_name" }, new Object[] { "db", "app1" }, new Object[] { "", "app2" }));
@@ -388,18 +412,22 @@ public class DbUtilitiesVendorMetadataTest {
 		final FakeDatabase sqlite = new FakeDatabase("SQLite").on("FROM sqlite_master", rows(new String[] { "name" }, new Object[] { "app1" }));
 		assertEquals(List.of("app1"), DbUtilities.getAvailableTables(sqlite.connection(), pattern));
 		assertTrue(sqlite.executed("name NOT LIKE 'APP\\\\_TMP_'"));
+		assertTrue(sqlite.executed("AND \\(name LIKE 'APP%' ESCAPE '\\\\' OR name LIKE 'OTHER\\\\_\\\\%' ESCAPE '\\\\'\\)"));
 
 		final FakeDatabase derby = new FakeDatabase("Apache Derby").on("FROM sys.systables", rows(new String[] { "tablename" }, new Object[] { "APP1" }));
 		assertEquals(List.of("APP1"), DbUtilities.getAvailableTables(derby.connection(), pattern));
 		assertTrue(derby.executed("tablename NOT LIKE 'APP\\\\_TMP_' \\{ESCAPE '\\\\'\\}"));
+		assertTrue(derby.executed("AND \\(tablename LIKE 'APP%' \\{ESCAPE '\\\\'\\} OR tablename LIKE 'OTHER\\\\_\\\\%' \\{ESCAPE '\\\\'\\}\\)"));
 
 		final FakeDatabase firebird = new FakeDatabase("Firebird").on("FROM rdb\\$relations", rows(new String[] { "table_name" }, new Object[] { "APP1" }));
 		assertEquals(List.of("APP1"), DbUtilities.getAvailableTables(firebird.connection(), pattern));
 		assertTrue(firebird.executed("TRIM\\(rdb\\$relation_name\\) NOT LIKE"));
+		assertTrue(firebird.executed("AND \\(TRIM\\(rdb\\$relation_name\\) LIKE 'APP%' ESCAPE '\\\\' OR TRIM\\(rdb\\$relation_name\\) LIKE"));
 
 		final FakeDatabase hsql = new FakeDatabase("HSQL Database Engine").on("system_tables", rows(new String[] { "table_name" }, new Object[] { "APP1" }));
 		assertEquals(List.of("APP1"), DbUtilities.getAvailableTables(hsql.connection(), pattern));
 		assertTrue(hsql.executed("table_name NOT LIKE 'APP\\\\_TMP_'"));
+		assertTrue(hsql.executed("AND \\(table_name LIKE 'APP%' ESCAPE '\\\\' OR table_name LIKE 'OTHER\\\\_\\\\%' ESCAPE '\\\\'\\)"));
 
 		final FakeDatabase cassandra = new FakeDatabase("Cassandra").on("system_schema.tables", rows(new String[] { "keyspace_name", "table_name" },
 				new Object[] { "system", "local" }, new Object[] { "ks", "app1" }, new Object[] { "ks", "app_tmp1" }, new Object[] { "ks", "other_x" }, new Object[] { "ks", "unmatched" }));
@@ -408,7 +436,11 @@ public class DbUtilitiesVendorMetadataTest {
 
 		final FakeDatabase msSql = new FakeDatabase("Microsoft SQL Server").on("FROM information_schema.tables", rows(new String[] { "table_name" }, new Object[] { "app1" }));
 		assertEquals(List.of("app1"), DbUtilities.getAvailableTables(msSql.connection(), pattern));
-		assertTrue(msSql.executed("WHERE table_name LIKE 'app%' ESCAPE '\\\\' AND table_name NOT LIKE 'app\\\\_tmp_'"));
+		assertTrue(msSql.executed("tables WHERE \\(table_name LIKE 'app%' ESCAPE '\\\\' OR table_name LIKE 'other\\\\_\\\\%' ESCAPE '\\\\'\\) AND table_name NOT LIKE 'app\\\\_tmp_' ESCAPE '\\\\' ORDER BY"));
+		DbUtilities.getAvailableTables(msSql.connection(), "!tmp*");
+		assertTrue(msSql.executed("tables WHERE table_name NOT LIKE 'tmp%' ESCAPE '\\\\' ORDER BY"));
+		DbUtilities.getAvailableTables(msSql.connection(), "");
+		assertTrue(msSql.executed("information_schema.tables ORDER BY"));
 	}
 
 	@Test

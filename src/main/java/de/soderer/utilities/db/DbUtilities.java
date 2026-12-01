@@ -2019,8 +2019,9 @@ public class DbUtilities {
 	}
 
 	/**
-	 * Returns the default values of all columns of a table. Supported for Oracle, HSQL, PostgreSQL and vendors
-	 * with an information_schema supporting SCHEMA() (MySQL, MariaDB). PostgreSQL integer defaults are returned as Integer.
+	 * Returns the default values of all columns of a table. Oracle, HSQL, PostgreSQL, MySQL and MariaDB are read from
+	 * their system tables, SQLite, Derby, Firebird and MsSQL from the JDBC meta data. Cassandra has no default values.
+	 * PostgreSQL integer defaults are returned as Integer.
 	 *
 	 * @param connection database connection
 	 * @param tableName name of the table, optionally with schema prefix for PostgreSQL
@@ -2109,6 +2110,14 @@ public class DbUtilities {
 						}
 					}
 				}
+			} else if (DbVendor.Cassandra == dbVendor) {
+				// Cassandra has no default values
+				for (final String columnName : getColumnNames(connection, tableName)) {
+					returnMap.put(columnName.toLowerCase(), null);
+				}
+			} else if (DbVendor.SQLite == dbVendor || DbVendor.Derby == dbVendor || DbVendor.Firebird == dbVendor || DbVendor.MsSQL == dbVendor) {
+				// Before, these vendors also used the MySQL statement below, which failed (e.g. Derby: Syntax error: Encountered "schema")
+				readColumnDefaultValuesFromMetaData(connection, tableName, returnMap);
 			} else {
 				final String sql = "SELECT column_name, column_default FROM information_schema.columns WHERE table_schema = (SELECT schema()) AND table_name = ?";
 				try (PreparedStatement preparedStatement = connection.prepareStatement(sql)) {
@@ -2128,6 +2137,103 @@ public class DbUtilities {
 			}
 			return returnMap;
 		}
+	}
+
+	/**
+	 * Reads the default values of the columns of a table from the JDBC meta data (DatabaseMetaData.getColumns(), column
+	 * COLUMN_DEF). Text defaults are returned without their quotes, like for the other vendors.
+	 *
+	 * @param connection database connection
+	 * @param tableName name of the table, optionally with schema prefix
+	 * @param returnMap map to put the default values into, by lowercased column names
+	 * @throws SQLException if the meta data cannot be read
+	 */
+	private static void readColumnDefaultValuesFromMetaData(final Connection connection, final String tableName, final CaseInsensitiveMap<Object> returnMap) throws SQLException {
+		final DatabaseMetaData metaData = connection.getMetaData();
+		String schemaName = null;
+		String tableNameWithoutSchema = tableName;
+		if (tableName.contains(".")) {
+			schemaName = tableName.substring(0, tableName.lastIndexOf("."));
+			tableNameWithoutSchema = tableName.substring(tableName.lastIndexOf(".") + 1);
+		} else {
+			try {
+				schemaName = connection.getSchema();
+			} catch (@SuppressWarnings("unused") final SQLException | AbstractMethodError e) {
+				// Not supported by the driver, so all schemas are searched
+			}
+		}
+		// Unquoted names are stored in upper case (Derby, Firebird) or in lower case by some vendors
+		if (metaData.storesUpperCaseIdentifiers()) {
+			tableNameWithoutSchema = tableNameWithoutSchema.toUpperCase();
+			schemaName = schemaName == null ? null : schemaName.toUpperCase();
+		} else if (metaData.storesLowerCaseIdentifiers()) {
+			tableNameWithoutSchema = tableNameWithoutSchema.toLowerCase();
+			schemaName = schemaName == null ? null : schemaName.toLowerCase();
+		}
+
+		try (ResultSet resultSet = metaData.getColumns(connection.getCatalog(), schemaName, tableNameWithoutSchema, "%")) {
+			while (resultSet.next()) {
+				final String columnName = resultSet.getString("COLUMN_NAME");
+				if (columnName != null) {
+					returnMap.put(columnName.toLowerCase(), normalizeDefaultValue(resultSet.getString("COLUMN_DEF")));
+				}
+			}
+		}
+	}
+
+	/**
+	 * Removes the vendor specific decoration of a default value of the JDBC meta data: a leading "DEFAULT" (Firebird),
+	 * enclosing parentheses (MsSQL, e.g. "((5))" or "('x')") and the quotes of text values.
+	 *
+	 * @param defaultValue the default value of the meta data
+	 * @return the default value, or null for no default value
+	 */
+	static String normalizeDefaultValue(final String defaultValue) {
+		if (defaultValue == null) {
+			return null;
+		}
+		String value = defaultValue.trim();
+		if (value.regionMatches(true, 0, "DEFAULT ", 0, "DEFAULT ".length())) {
+			value = value.substring("DEFAULT ".length()).trim();
+		}
+		while (value.length() >= 2 && value.startsWith("(") && value.endsWith(")") && isEnclosedByOuterParentheses(value)) {
+			value = value.substring(1, value.length() - 1).trim();
+		}
+		if (value.isEmpty() || "NULL".equalsIgnoreCase(value)) {
+			return null;
+		} else if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
+			return value.substring(1, value.length() - 1).replace("''", "'");
+		} else if (value.length() >= 3 && (value.startsWith("N'") || value.startsWith("n'")) && value.endsWith("'")) {
+			// MsSQL unicode text literal
+			return value.substring(2, value.length() - 1).replace("''", "'");
+		} else {
+			return value;
+		}
+	}
+
+	/**
+	 * Checks whether the first opening parenthesis of a value is closed at its very end, e.g. true for "((5))", but false
+	 * for "(a) + (b)". Parentheses within quoted text are ignored.
+	 */
+	private static boolean isEnclosedByOuterParentheses(final String value) {
+		int depth = 0;
+		boolean inQuotes = false;
+		for (int i = 0; i < value.length(); i++) {
+			final char character = value.charAt(i);
+			if (character == '\'') {
+				inQuotes = !inQuotes;
+			} else if (!inQuotes) {
+				if (character == '(') {
+					depth++;
+				} else if (character == ')') {
+					depth--;
+					if (depth == 0 && i < value.length() - 1) {
+						return false;
+					}
+				}
+			}
+		}
+		return depth == 0;
 	}
 
 	/**
@@ -2461,16 +2567,7 @@ public class DbUtilities {
 			String tableQuery;
 			if (DbVendor.Oracle == dbVendor) {
 				tableQuery = "SELECT DISTINCT table_name FROM all_tables WHERE owner NOT IN ('CTXSYS', 'DBSNMP', 'MDDATA', 'MDSYS', 'DMSYS', 'OLAPSYS', 'ORDPLUGINS', 'OUTLN', 'SI_INFORMATN_SCHEMA', 'SYS', 'SYSMAN', 'SYSTEM')";
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().toUpperCase().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						if (tablePattern.startsWith("!")) {
-							tableQuery += " AND table_name NOT LIKE '" + tablePattern.substring(1) + "' ESCAPE '\\'";
-						} else {
-							tableQuery += " AND table_name LIKE '" + tablePattern + "' ESCAPE '\\'";
-						}
-					}
-				}
+				tableQuery += createTablePatternCondition(tablePatternExpression, "table_name", true, "ESCAPE '\\'");
 				tableQuery += " ORDER BY table_name";
 
 				try (ResultSet resultSet = statement.executeQuery(tableQuery)) {
@@ -2650,16 +2747,7 @@ public class DbUtilities {
 				}
 			} else if (DbVendor.SQLite == dbVendor) {
 				tableQuery = "SELECT name FROM sqlite_master WHERE type = 'table'";
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().toUpperCase().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						if (tablePattern.startsWith("!")) {
-							tableQuery += " AND name NOT LIKE '" + tablePattern.substring(1) + "' ESCAPE '\\'";
-						} else {
-							tableQuery += " AND name LIKE '" + tablePattern + "' ESCAPE '\\'";
-						}
-					}
-				}
+				tableQuery += createTablePatternCondition(tablePatternExpression, "name", true, "ESCAPE '\\'");
 				tableQuery += " ORDER BY name";
 
 				try (ResultSet resultSet = statement.executeQuery(tableQuery)) {
@@ -2671,16 +2759,7 @@ public class DbUtilities {
 				}
 			} else if (DbVendor.Derby == dbVendor) {
 				tableQuery = "SELECT tablename FROM sys.systables WHERE tabletype = 'T'";
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().toUpperCase().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						if (tablePattern.startsWith("!")) {
-							tableQuery += " AND tablename NOT LIKE '" + tablePattern.substring(1) + "' {ESCAPE '\\'}";
-						} else {
-							tableQuery += " AND tablename LIKE '" + tablePattern + "' {ESCAPE '\\'}";
-						}
-					}
-				}
+				tableQuery += createTablePatternCondition(tablePatternExpression, "tablename", true, "{ESCAPE '\\'}");
 				tableQuery += " ORDER BY tablename";
 
 				try (ResultSet resultSet = statement.executeQuery(tableQuery)) {
@@ -2692,16 +2771,7 @@ public class DbUtilities {
 				}
 			} else if (DbVendor.Firebird == dbVendor) {
 				tableQuery = "SELECT TRIM(rdb$relation_name) AS table_name FROM rdb$relations WHERE rdb$view_blr IS NULL AND (rdb$system_flag IS NULL OR rdb$system_flag = 0)";
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().toUpperCase().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						if (tablePattern.startsWith("!")) {
-							tableQuery += " AND TRIM(rdb$relation_name) NOT LIKE '" + tablePattern.substring(1) + "' ESCAPE '\\'";
-						} else {
-							tableQuery += " AND TRIM(rdb$relation_name) LIKE '" + tablePattern + "' ESCAPE '\\'";
-						}
-					}
-				}
+				tableQuery += createTablePatternCondition(tablePatternExpression, "TRIM(rdb$relation_name)", true, "ESCAPE '\\'");
 				tableQuery += " ORDER BY rdb$relation_name";
 
 				try (ResultSet resultSet = statement.executeQuery(tableQuery)) {
@@ -2713,16 +2783,7 @@ public class DbUtilities {
 				}
 			} else if (DbVendor.HSQL == dbVendor) {
 				tableQuery = "SELECT table_name FROM information_schema.system_tables WHERE table_type = 'TABLE' AND table_schem = 'PUBLIC'";
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().toUpperCase().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						if (tablePattern.startsWith("!")) {
-							tableQuery += " AND table_name NOT LIKE '" + tablePattern.substring(1) + "' ESCAPE '\\'";
-						} else {
-							tableQuery += " AND table_name LIKE '" + tablePattern + "' ESCAPE '\\'";
-						}
-					}
-				}
+				tableQuery += createTablePatternCondition(tablePatternExpression, "table_name", true, "ESCAPE '\\'");
 				tableQuery += " ORDER BY table_name";
 
 				try (ResultSet resultSet = statement.executeQuery(tableQuery)) {
@@ -2786,18 +2847,10 @@ public class DbUtilities {
 				}
 			} else if (DbVendor.MsSQL == dbVendor) {
 				tableQuery = "SELECT DISTINCT table_name FROM information_schema.tables";
-				boolean firstCondition = true;
-				for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
-					if (Utilities.isNotBlank(tablePattern)) {
-						tablePattern = tablePattern.trim().replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
-						final String conjunction = firstCondition ? " WHERE " : " AND ";
-						firstCondition = false;
-						if (tablePattern.startsWith("!")) {
-							tableQuery += conjunction + "table_name NOT LIKE '" + tablePattern.substring(1) + "' ESCAPE '\\'";
-						} else {
-							tableQuery += conjunction + "table_name LIKE '" + tablePattern + "' ESCAPE '\\'";
-						}
-					}
+				final String patternCondition = createTablePatternCondition(tablePatternExpression, "table_name", false, "ESCAPE '\\'");
+				if (!patternCondition.isEmpty()) {
+					// The condition starts with " AND ", but this statement has no other condition
+					tableQuery += " WHERE " + patternCondition.substring(" AND ".length());
 				}
 				tableQuery += " ORDER BY table_name";
 
@@ -2813,6 +2866,49 @@ public class DbUtilities {
 				throw new Exception("Unknown database vendor");
 			}
 		}
+	}
+
+	/**
+	 * Creates the SQL condition for a table pattern expression (see {@link #getAvailableTables(Connection, String)}).
+	 * Several include patterns are combined with OR, exclude patterns (with leading "!") with AND. Before, all patterns
+	 * were combined with AND for Oracle, SQLite, Derby, Firebird, HSQL and MsSQL, so an expression with more than one
+	 * include pattern (e.g. "table_a, table_b") found no table.
+	 *
+	 * @param tablePatternExpression the table pattern expression
+	 * @param columnExpression the SQL expression of the table name
+	 * @param upperCase true to compare with upper case patterns (vendors storing unquoted names in upper case)
+	 * @param escapeClause the vendor specific escape clause of the LIKE patterns
+	 * @return the condition starting with " AND ", or an empty string if there are no patterns
+	 */
+	private static String createTablePatternCondition(final String tablePatternExpression, final String columnExpression, final boolean upperCase, final String escapeClause) {
+		final List<String> inclusionConditions = new ArrayList<>();
+		final List<String> exclusionConditions = new ArrayList<>();
+		for (String tablePattern : tablePatternExpression.split(",| |;|\\||\n")) {
+			if (Utilities.isNotBlank(tablePattern)) {
+				tablePattern = tablePattern.trim();
+				if (upperCase) {
+					tablePattern = tablePattern.toUpperCase();
+				}
+				// Quotes are doubled, so a pattern cannot break the SQL statement
+				tablePattern = tablePattern.replace("'", "''").replace("%", "\\%").replace("_", "\\_").replace("*", "%").replace("?", "_");
+				if (tablePattern.startsWith("!")) {
+					exclusionConditions.add(columnExpression + " NOT LIKE '" + tablePattern.substring(1) + "' " + escapeClause);
+				} else {
+					inclusionConditions.add(columnExpression + " LIKE '" + tablePattern + "' " + escapeClause);
+				}
+			}
+		}
+
+		final StringBuilder condition = new StringBuilder();
+		if (inclusionConditions.size() == 1) {
+			condition.append(" AND ").append(inclusionConditions.get(0));
+		} else if (inclusionConditions.size() > 1) {
+			condition.append(" AND (").append(Utilities.join(inclusionConditions, " OR ")).append(")");
+		}
+		for (final String exclusionCondition : exclusionConditions) {
+			condition.append(" AND ").append(exclusionCondition);
+		}
+		return condition.toString();
 	}
 
 	/**
@@ -2941,7 +3037,8 @@ public class DbUtilities {
 				case Date: return "DATE";
 				case Integer: return "INTEGER";
 				case BigInteger: return "BIGINT";
-				case Float: return "REAL";
+				// REAL has single precision only (about 6 digits), so doubles lost precision
+				case Float: return "DOUBLE PRECISION";
 				case String: return "VARCHAR";
 				case Boolean: return "BOOLEAN";
 				default: return "VARCHAR";
@@ -3006,7 +3103,8 @@ public class DbUtilities {
 				case Date: return "DATE";
 				case Integer: return "INT";
 				case BigInteger: return "BIGINT";
-				case Float: return "REAL";
+				// REAL has single precision only (about 7 digits), FLOAT is FLOAT(53) with double precision
+				case Float: return "FLOAT";
 				case String: return "VARCHAR";
 				case Boolean: return "BIT";
 				default: return "VARCHAR";

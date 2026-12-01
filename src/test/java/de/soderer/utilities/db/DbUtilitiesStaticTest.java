@@ -97,12 +97,12 @@ public class DbUtilitiesStaticTest {
 				{ "MySQL", "LONGBLOB", "LONGTEXT", "TIMESTAMP NULL", "DATE", "INT", "BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN" },
 				{ "MariaDB", "LONGBLOB", "LONGTEXT", "TIMESTAMP NULL", "DATE", "INT", "BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN" },
 				{ "HSQL", "BLOB", "CLOB", "TIMESTAMP", "DATE", "INTEGER", "BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN" },
-				{ "PostgreSQL", "BYTEA", "TEXT", "TIMESTAMP", "DATE", "INTEGER", "BIGINT", "REAL", "VARCHAR", "BOOLEAN" },
+				{ "PostgreSQL", "BYTEA", "TEXT", "TIMESTAMP", "DATE", "INTEGER", "BIGINT", "DOUBLE PRECISION", "VARCHAR", "BOOLEAN" },
 				{ "SQLite", "BLOB", "CLOB", "TIMESTAMP", "DATE", "INTEGER", "INTEGER", "DOUBLE", "VARCHAR", "BOOLEAN" },
 				{ "Derby", "BLOB", "CLOB", "TIMESTAMP", "DATE", "INTEGER", "BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN" },
 				{ "Firebird", "BLOB SUB_TYPE BINARY", "BLOB SUB_TYPE TEXT", "TIMESTAMP", "DATE", "INTEGER", "BIGINT", "DOUBLE PRECISION", "VARCHAR", "BOOLEAN" },
 				{ "Cassandra", "BLOB", "TEXT", "TIMESTAMP", "DATE", "INT", "BIGINT", "DOUBLE", "VARCHAR", "BOOLEAN" },
-				{ "MsSQL", "VARBINARY(MAX)", "VARCHAR(MAX)", "DATETIME", "DATE", "INT", "BIGINT", "REAL", "VARCHAR", "BIT" } };
+				{ "MsSQL", "VARBINARY(MAX)", "VARCHAR(MAX)", "DATETIME", "DATE", "INT", "BIGINT", "FLOAT", "VARCHAR", "BIT" } };
 		final DbSimpleDataType[] simpleDataTypes = { DbSimpleDataType.Blob, DbSimpleDataType.Clob, DbSimpleDataType.DateTime, DbSimpleDataType.Date, DbSimpleDataType.Integer,
 				DbSimpleDataType.BigInteger, DbSimpleDataType.Float, DbSimpleDataType.String, DbSimpleDataType.Boolean };
 		for (final String[] expectedVendorTypes : expectedTypes) {
